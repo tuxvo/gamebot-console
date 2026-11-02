@@ -36,4 +36,6 @@ python chessfinal.py
 - **Multi-cloud AI backend:** two isolated clients — official `google-genai` for Gemini structured JSON, official `openai` client for the Microsoft side (Azure OpenAI or GitHub Models on Azure AI infrastructure), both lazily initialized and running in worker threads so the game loop never blocks.
 - **Stale-UI-proof:** control messages are deleted and recreated at every phase change so leftover Discord reactions can't desync the game.
 
+Link to invite bot: https://discord.com/oauth2/authorize?client_id=1553253173270155384
+
 Built solo in one weekend for a hackathon (Microsoft track + MLH Best Use of Gemini API).
