@@ -12,17 +12,21 @@ THE BOARD  (all names are original)
   ❓ Event squares draw an Event Card (cash, moves, jail, a Get-Out-of-Jail card…).
   💸💎 Taxes · 🚔 Jail · 🅿️ Free Pause · 👮 Go To Jail.
 
-YOUR TURN  (everything is a button)
+PRIVATE CONTROLS — the turn buttons are never in front of the wrong player
+  The board message has ONE button, [🎮 My Controls], the same for everybody. It opens a
+  PRIVATE panel (only you can see it) showing your cash, position and deeds. On your
+  turn that panel also holds the real controls:
   🎲 Roll Dice      Move, then the square you land on is resolved for you.
                     Doubles = roll again (three doubles in a row = Jail).
   💰 Buy / ⏭ Pass   Land on an unowned square and you may buy it at list price.
   🏗️ Upgrade        Own a whole colour group? Build up to 4 upgrades + a Landmark
                     per district (evenly across the group). Upgrades multiply rent.
-  🤝 Trade          Offer properties and/or cash to another player. They get a
-                    public Accept / Decline prompt.
-  📋 My Deeds       A private list of everything you own and what it earns.
+  🤝 Trade          Offer properties and/or cash to another player. The offer appears
+                    in THEIR private panel with Accept / Decline (others can't see the terms).
   🏳️ Resign         Leave the game.
   🚔 In Jail?       Roll for doubles (3 tries), pay $50, or use a Get-Out card.
+  When it isn't your turn the panel just says who you're waiting for. The board shows
+  only the most recent turn under "Last turn" — older events disappear.
 
 MONEY TROUBLE  (no menus — it is automatic)
   If you owe more than you hold, upgrades are sold back at half price, then
@@ -44,6 +48,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
@@ -68,6 +73,7 @@ MAX_LEVEL = 5                       # 4 upgrades + a Landmark
 UPGRADE_MULT = (1, 5, 15, 45, 80, 125)
 LOBBY_TIMEOUT = 10 * 60
 TURN_TIMEOUT = 180
+PANEL_TIMEOUT = 15 * 60
 IDLE_STRIKES = 3
 LOG_LINES = 6
 TRADE_TIMEOUT = 5 * 60
@@ -256,9 +262,7 @@ class TradeOffer:
     get_props: list[int]
     give_cash: int
     get_cash: int
-    message: Optional[discord.Message] = None
-    view: Optional[discord.ui.View] = None
-    embed: Optional[discord.Embed] = None
+    expires: float = 0.0
 
 
 # ===========================================================================
@@ -290,6 +294,8 @@ class TycoonGame:
         self.offer: Optional[TradeOffer] = None
         self.bankrupt_order: list[Player] = []
         self.last_exit_was_forfeit = False
+        self.turn_serial = 0
+        self.log_serial = 0
         self.log: deque[str] = deque(maxlen=LOG_LINES)
         self.result_text = ""
         self.elo_line = ""
@@ -310,7 +316,13 @@ class TycoonGame:
     def by_id(self, user_id: int) -> Player:
         return next(p for p in self.players if p.user_id == user_id)
 
-    def note(self, line: str) -> None:
+    def note(self, line: str, sticky: bool = False) -> None:
+        """Log an event. Only the most recent TURN is ever shown, so the log clears itself
+        the first time something is recorded after the turn has changed hands.
+        (sticky=True appends without clearing, for out-of-turn events such as trades.)"""
+        if not sticky and self.log_serial != self.turn_serial:
+            self.log.clear()
+            self.log_serial = self.turn_serial
         self.log.append(line[:170])
 
     def release(self) -> None:
@@ -537,6 +549,7 @@ class TycoonGame:
                 if nxt <= old:
                     self.round += 1
                 self.turn = nxt
+                self.turn_serial += 1
                 break
         self.phase = "roll"
 
@@ -672,7 +685,7 @@ class TycoonGame:
             e.description = (
                 f"<@{self.host_id}> opened a game — **{MIN_PLAYERS}–{MAX_PLAYERS} players**.\n\n"
                 f"💵 Everyone starts with **{money(START_CASH)}**.\n"
-                "🎲 Roll, buy districts, collect rent, build **upgrades** and strike **trades**.\n"
+                "🎲 Roll, buy districts, collect rent, build **upgrades** and strike **trades** — all from a private panel.\n"
                 "❓ Event cards, 🚔 Jail, 🚇 Metro lines and 💡 utilities are all in play.\n"
                 f"🏆 Last tycoon standing wins — or the richest after **{MAX_ROUNDS} rounds**.\n\n"
                 "Tap **Join** to take a seat. The host taps **Start Game** when everyone is in.")
@@ -703,14 +716,20 @@ class TycoonGame:
             if cur is not None:
                 if self.phase == "buy" and self.pending_buy is not None:
                     sq = SQUARES[self.pending_buy]
-                    todo = f"buy **{sq.name}** for {money(sq.price)}?"
+                    todo = f"deciding whether to buy **{sq.name}** ({money(sq.price)})"
                 elif cur.jailed:
-                    todo = "in Jail — roll for doubles, pay the fine, or use a card"
+                    todo = "in Jail — tap **🎮 My Controls**"
                 else:
-                    todo = "tap **🎲 Roll Dice**"
+                    todo = "tap **🎮 My Controls** to roll"
                 e.add_field(name="🎯 Turn", value=f"{cur.token} <@{cur.user_id}> at "
                                                   f"{self.square_info(cur)}\n{todo}", inline=False)
-            e.add_field(name="Last events", value="\n".join(self.log) or "—", inline=False)
+            offer = self.live_offer()
+            if offer is not None and self.phase in ("roll", "buy"):
+                a, b = self.by_id(offer.proposer), self.by_id(offer.partner)
+                e.add_field(name="🤝 Trade offer",
+                            value=f"{a.token} **{clean(a.name)}** made {b.token} <@{b.user_id}> an offer — "
+                                  f"**{clean(b.name)}**: open **🎮 My Controls** to answer.", inline=False)
+            e.add_field(name="Last turn", value="\n".join(self.log) or "—", inline=False)
             footer += f" · round {min(self.round, MAX_ROUNDS)}/{MAX_ROUNDS}"
         if self.launch.pro:
             footer += " · ⭐ Pro"
@@ -752,16 +771,19 @@ class TycoonGame:
         if self.view is not None:
             self.view.stop()
             self.view = None
-        self.expire_offer()
+        self.offer = None
         self.release()
 
-    async def commit(self, interaction: Optional[discord.Interaction]) -> None:
-        """After any state change: finish the game if it is decided, else redraw."""
+    async def commit(self, interaction: Optional[discord.Interaction] = None) -> None:
+        """After any state change: finish the game if it is decided, else redraw the board.
+        If `interaction` came from a private panel, that panel is rewritten too."""
         outcome = self.check_end()
         if outcome is not None:
-            await self.finish(interaction, outcome)
+            await self.finish(outcome)
         else:
-            await self.push(interaction)
+            await self.push(None)
+        if interaction is not None:
+            await self.update_panel(interaction, "\n".join(self.log))
 
     # ------------------------------ lobby --------------------------------
     def free_token(self) -> str:
@@ -819,6 +841,7 @@ class TycoonGame:
             self.phase = "roll"
             order = " → ".join(f"{p.token} {clean(p.name)}" for p in self.players)
             self.note(f"🎬 Game on! Turn order: {order}")
+            self.turn_serial = 1                         # so the first real action replaces this line
             await self.push(interaction)
 
     async def on_cancel(self, interaction: discord.Interaction, token: int) -> None:
@@ -843,23 +866,111 @@ class TycoonGame:
             self.release()
             await self.push(None)
 
-    # ------------------------------ turn actions -------------------------
+    # ------------------------------ private panel ------------------------
     def check_turn(self, interaction: discord.Interaction, token: int, phase: str) -> Optional[str]:
         if self.phase != phase or token != self.token:
-            return "⌛ Those buttons are out of date — use the newest board."
+            return "⌛ That panel was out of date — here's the latest."
         cur = self.current
         assert cur is not None
         if interaction.user.id != cur.user_id:
-            if self.find(interaction.user.id) is None:
-                return "🚫 You're not in this game."
-            return f"⏳ Not your turn — waiting on {clean(cur.name)}."
+            return "⏳ It isn't your turn."
         return None
 
+    def deeds_text(self, p: Player) -> str:
+        lines = []
+        for g, grp in GROUPS.items():
+            owned = [s for s in GROUP_SQUARES[g] if self.owner.get(s) == p.user_id]
+            if not owned:
+                continue
+            parts = [SQUARES[s].name + (f" Lv{self.level[s]}" if self.level.get(s) else "") for s in owned]
+            full = (" ✅ **full set**" if len(owned) == len(GROUP_SQUARES[g])
+                    else f" ({len(owned)}/{len(GROUP_SQUARES[g])})")
+            lines.append(f"{grp.emoji} " + ", ".join(parts) + full)
+        st = [s for s in STATIONS if self.owner.get(s) == p.user_id]
+        if st:
+            lines.append(f"🚇 {', '.join(SQUARES[s].name for s in st)} — rent {money(25 * 2 ** (len(st) - 1))}")
+        ut = [s for s in UTILITIES if self.owner.get(s) == p.user_id]
+        if ut:
+            lines.append(f"{'💡' if ut[0] == UTILITIES[0] else '🚰'} {', '.join(SQUARES[s].name for s in ut)} — "
+                         f"rent dice × {4 if len(ut) == 1 else 10}")
+        return "\n".join(lines) or "You don't own anything yet."
+
+    def panel_for(self, user_id: int, note: str = "") -> tuple[discord.Embed, Optional[discord.ui.View]]:
+        """What this person should see in their private panel right now."""
+        e = discord.Embed(color=self.theme["color"])
+        p = self.find(user_id)
+        extra = f"{note}\n\n" if note else ""
+        if p is None:
+            e.title = f"🏙️ {GAME_NAME}"
+            e.description = f"{extra}👀 You're not a player in this game."
+            return e, None
+        if self.phase == "over":
+            e.title = f"🏁 {GAME_NAME} — Game over"
+            e.description = f"{extra}{self.result_text}"
+            return e, None
+        cur = self.current
+        assert cur is not None
+        mine = cur is p
+        status = f"💵 **{money(p.cash)}** · net worth {money(self.net_worth(p))}"
+        if p.jailed:
+            status += " · 🚔 in Jail"
+        if p.jail_cards:
+            status += f" · 🃏×{p.jail_cards}"
+        if mine:
+            e.title = f"{p.token} Your turn, {clean(p.name)}"
+            if self.phase == "buy" and self.pending_buy is not None:
+                sq = SQUARES[self.pending_buy]
+                todo = f"**{sq.name}** {sq.emoji} is for sale at **{money(sq.price)}**. Buy it?"
+            elif p.jailed:
+                todo = (f"You're in Jail (try {p.jail_turns + 1}/3). Roll for doubles, pay {money(JAIL_FEE)}, "
+                        "or use a card.")
+            else:
+                todo = "Tap **🎲 Roll Dice**. You can also **Upgrade** or **Trade** first."
+        else:
+            e.title = f"⏳ Waiting for {clean(cur.name)}"
+            todo = (f"It's {cur.token} **{clean(cur.name)}**'s turn — your turn buttons appear here "
+                    "when it's yours.")
+        text = (f"{extra}{status}\n📍 {self.square_info(p)}\n\n{todo}\n\n**📋 Your deeds**\n"
+                f"{self.deeds_text(p)}")
+        offer = self.live_offer()
+        if offer is not None:
+            a, b = self.by_id(offer.proposer), self.by_id(offer.partner)
+            if offer.partner == p.user_id:
+                text += (f"\n\n🤝 **{a.token} {clean(a.name)} offers you a deal**\n"
+                         f"**They give:**\n{self.describe_side(offer.give_props, offer.give_cash)}\n"
+                         f"**You give:**\n{self.describe_side(offer.get_props, offer.get_cash)}")
+            elif offer.proposer == p.user_id:
+                text += f"\n\n📨 Your offer to {b.token} **{clean(b.name)}** is waiting for an answer."
+        e.description = text[:4000]
+        return e, MainPanel(self, self.token, p, mine, offer)
+
+    async def open_panel(self, interaction: discord.Interaction) -> None:
+        """Public [My Controls] button: send this person their private panel."""
+        if self.phase == "lobby":
+            await deny(interaction, "The game hasn't started yet.")
+            return
+        embed, view = self.panel_for(interaction.user.id)
+        kwargs: dict[str, Any] = {"embed": embed, "ephemeral": True}
+        if view is not None:
+            kwargs["view"] = view
+        await interaction.response.send_message(**kwargs)
+
+    async def update_panel(self, interaction: discord.Interaction, note: str = "") -> None:
+        embed, view = self.panel_for(interaction.user.id, note)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(embed=embed, view=view)
+        else:
+            await interaction.response.edit_message(embed=embed, view=view)
+
+    async def on_back(self, interaction: discord.Interaction) -> None:
+        await self.update_panel(interaction)
+
+    # ------------------------------ turn actions -------------------------
     async def on_roll(self, interaction: discord.Interaction, token: int) -> None:
         async with self.lock:
             problem = self.check_turn(interaction, token, "roll")
             if problem:
-                await deny(interaction, problem)
+                await self.update_panel(interaction, problem)
                 return
             p = self.current
             assert p is not None
@@ -874,15 +985,15 @@ class TycoonGame:
         async with self.lock:
             problem = self.check_turn(interaction, token, "roll")
             if problem:
-                await deny(interaction, problem)
+                await self.update_panel(interaction, problem)
                 return
             p = self.current
             assert p is not None
             if not p.jailed:
-                await deny(interaction, "You're not in Jail.")
+                await self.update_panel(interaction, "You're not in Jail.")
                 return
             if p.cash < JAIL_FEE:
-                await deny(interaction, f"You need {money(JAIL_FEE)} to pay the fine.")
+                await self.update_panel(interaction, f"You need {money(JAIL_FEE)} to pay the fine.")
                 return
             p.idle = 0
             self.pay_fine(p)
@@ -892,12 +1003,12 @@ class TycoonGame:
         async with self.lock:
             problem = self.check_turn(interaction, token, "roll")
             if problem:
-                await deny(interaction, problem)
+                await self.update_panel(interaction, problem)
                 return
             p = self.current
             assert p is not None
             if not p.jailed or p.jail_cards < 1:
-                await deny(interaction, "You don't have a Get-Out-of-Jail card to use right now.")
+                await self.update_panel(interaction, "You don't have a Get-Out-of-Jail card to use right now.")
                 return
             p.idle = 0
             p.jail_cards -= 1
@@ -911,7 +1022,7 @@ class TycoonGame:
         async with self.lock:
             problem = self.check_turn(interaction, token, "buy")
             if problem:
-                await deny(interaction, problem)
+                await self.update_panel(interaction, problem)
                 return
             p = self.current
             assert p is not None and self.pending_buy is not None
@@ -936,41 +1047,7 @@ class TycoonGame:
         else:
             self.end_turn()
 
-    async def on_deeds(self, interaction: discord.Interaction) -> None:
-        p = self.find(interaction.user.id)
-        if self.phase not in ("roll", "buy") or p is None:
-            await deny(interaction, "🚫 You're not in this game.")
-            return
-        lines = [f"📋 **Your deeds** — cash **{money(p.cash)}** · net worth **{money(self.net_worth(p))}**"
-                 + (f" · 🃏×{p.jail_cards}" if p.jail_cards else "")]
-        owned = self.owned_by(p.user_id)
-        if not owned:
-            lines.append("You don't own anything yet.")
-        for s in owned:
-            sq = SQUARES[s]
-            lvl = self.level.get(s, 0)
-            tag = f" · Lv {lvl}" if lvl else ""
-            lines.append(f"{sq.emoji} **{sq.name}**{tag} — rent now {money(self.rent_for(s, 7))}"
-                         + (" (utility: dice × multiplier)" if sq.kind == "utility" else ""))
-        await deny(interaction, "\n".join(lines)[:1900])
-
     # ------------------------------ upgrades -----------------------------
-    async def on_upgrade_open(self, interaction: discord.Interaction, token: int) -> None:
-        problem = self.check_turn(interaction, token, "roll")
-        if problem:
-            await deny(interaction, problem)
-            return
-        p = self.current
-        assert p is not None
-        options = self.upgrade_options(p)
-        if not options:
-            await deny(interaction, "🏗️ Nothing to upgrade right now. You need **every** district of a "
-                                    "colour group, enough cash, and upgrades must stay even across the group.")
-            return
-        await interaction.response.send_message(
-            f"🏗️ **Build an upgrade** — you have {money(p.cash)}.",
-            view=UpgradeView(self, p.user_id, options), ephemeral=True)
-
     def upgrade_options(self, p: Player) -> list[discord.SelectOption]:
         out = []
         for s in self.upgradable(p)[:25]:
@@ -983,14 +1060,36 @@ class TycoonGame:
                                             description=f"{money(cost)} · rent becomes {money(new_rent)}"))
         return out
 
-    async def do_upgrade(self, interaction: discord.Interaction, user_id: int, s: int) -> None:
+    def upgrade_screen(self, p: Player, note: str = "") -> tuple[discord.Embed, discord.ui.View]:
+        e = discord.Embed(title="🏗️ Build an upgrade", color=self.theme["color"],
+                          description=f"{note}\nYou have **{money(p.cash)}**. Pick a district — each option shows "
+                                      "the cost and the new rent.")
+        return e, UpgradeView(self, self.token, self.upgrade_options(p))
+
+    async def on_upgrade_open(self, interaction: discord.Interaction, token: int) -> None:
+        problem = self.check_turn(interaction, token, "roll")
+        if problem:
+            await self.update_panel(interaction, problem)
+            return
+        p = self.current
+        assert p is not None
+        if not self.upgrade_options(p):
+            await self.update_panel(interaction, "🏗️ Nothing to upgrade right now. You need **every** district of a "
+                                                 "colour group, enough cash, and upgrades must stay even across the group.")
+            return
+        embed, view = self.upgrade_screen(p)
+        await interaction.response.edit_message(embed=embed, view=view)
+
+    async def do_upgrade(self, interaction: discord.Interaction, token: int, s: int) -> None:
         async with self.lock:
-            p = self.current
-            if self.phase != "roll" or p is None or p.user_id != user_id:
-                await deny(interaction, "⏳ You can only upgrade at the start of your own turn.")
+            problem = self.check_turn(interaction, token, "roll")
+            if problem:
+                await self.update_panel(interaction, problem)
                 return
+            p = self.current
+            assert p is not None
             if s not in self.upgradable(p):
-                await deny(interaction, "⚠️ That upgrade isn't available any more.")
+                await self.update_panel(interaction, "⚠️ That upgrade isn't available any more.")
                 return
             sq = SQUARES[s]
             cost = GROUPS[sq.group].upgrade_cost
@@ -998,48 +1097,49 @@ class TycoonGame:
             self.level[s] = self.level.get(s, 0) + 1
             what = "a **Landmark**" if self.level[s] == MAX_LEVEL else f"upgrade #{self.level[s]}"
             self.note(f"🏗️ {p.token} **{clean(p.name)}** built {what} on **{sq.name}** ({money(cost)}).")
-            options = self.upgrade_options(p)
-            if options:
-                await interaction.response.edit_message(
-                    content=f"🏗️ Built on **{sq.name}**! You have {money(p.cash)}. Build more?",
-                    view=UpgradeView(self, user_id, options))
-            else:
-                await interaction.response.edit_message(
-                    content=f"🏗️ Built on **{sq.name}**! No more upgrades available right now.", view=None)
             await self.push(None)
+            if self.upgrade_options(p):
+                embed, view = self.upgrade_screen(p, f"✅ Built {what} on **{sq.name}**!")
+                await interaction.response.edit_message(embed=embed, view=view)
+            else:
+                await self.update_panel(interaction, f"✅ Built {what} on **{sq.name}**! Nothing more to upgrade right now.")
 
     # ------------------------------ trading ------------------------------
+    def live_offer(self) -> Optional[TradeOffer]:
+        """The pending trade offer, or None. Expired offers disappear on their own."""
+        if self.offer is not None and time.monotonic() > self.offer.expires:
+            self.offer = None
+        return self.offer
+
     def expire_offer(self) -> None:
-        if self.offer is not None and self.offer.view is not None:
-            self.offer.view.stop()
         self.offer = None
 
     async def on_trade_open(self, interaction: discord.Interaction, token: int) -> None:
         problem = self.check_turn(interaction, token, "roll")
         if problem:
-            await deny(interaction, problem)
+            await self.update_panel(interaction, problem)
             return
-        if self.offer is not None:
-            await deny(interaction, "🤝 There's already a trade offer waiting for an answer.")
+        if self.live_offer() is not None:
+            await self.update_panel(interaction, "🤝 There's already a trade offer waiting for an answer.")
             return
         p = self.current
         assert p is not None
         partners = [q for q in self.active() if q is not p]
-        await interaction.response.send_message(
-            "🤝 **Trade** — who do you want to deal with?",
-            view=PartnerView(self, p.user_id, partners), ephemeral=True)
+        e = discord.Embed(title="🤝 Trade", description="Who do you want to deal with?", color=self.theme["color"])
+        await interaction.response.edit_message(embed=e, view=PartnerView(self, token, partners))
 
-    async def on_trade_partner(self, interaction: discord.Interaction, user_id: int,
-                               partner_id: int) -> None:
-        p = self.find(user_id)
+    async def on_trade_partner(self, interaction: discord.Interaction, token: int, partner_id: int) -> None:
+        problem = self.check_turn(interaction, token, "roll")
         q = self.find(partner_id)
-        if self.phase != "roll" or p is None or q is None or self.current is not p:
-            await deny(interaction, "⏳ You can only trade at the start of your own turn.")
+        if problem or q is None:
+            await self.update_panel(interaction, problem or "That player has left the game.")
             return
-        await interaction.response.edit_message(
-            content=f"🤝 **Trade with {q.token} {clean(q.name)}** — choose what each side gives, "
-                    "then **Send Offer**.",
-            view=TradeBuilderView(self, p, q))
+        p = self.current
+        assert p is not None
+        e = discord.Embed(title=f"🤝 Trade with {q.token} {clean(q.name)}", color=self.theme["color"],
+                          description="Choose what each side gives, then **Send Offer**. They'll see it in their "
+                                      "own panel with Accept / Decline.")
+        await interaction.response.edit_message(embed=e, view=TradeBuilderView(self, token, p, q))
 
     def validate_offer(self, o: TradeOffer, *, check_turn: bool) -> Optional[str]:
         p, q = self.find(o.proposer), self.find(o.partner)
@@ -1065,49 +1165,46 @@ class TycoonGame:
             parts.append(f"💵 {money(cash)}")
         return "\n".join(parts) or "—"
 
-    async def send_offer(self, interaction: discord.Interaction, o: TradeOffer) -> None:
+    async def send_offer(self, interaction: discord.Interaction, token: int, o: TradeOffer) -> None:
         async with self.lock:
-            if self.offer is not None:
-                await deny(interaction, "🤝 There's already a trade offer waiting for an answer.")
+            problem = self.check_turn(interaction, token, "roll")
+            if problem:
+                await self.update_panel(interaction, problem)
+                return
+            if self.live_offer() is not None:
+                await self.update_panel(interaction, "🤝 There's already a trade offer waiting for an answer.")
                 return
             error = self.validate_offer(o, check_turn=True)
             if error:
-                await deny(interaction, f"❌ {error}")
+                await self.update_panel(interaction, f"❌ {error}")
+                return
+            o.expires = time.monotonic() + TRADE_TIMEOUT
+            self.offer = o
+            p, q = self.by_id(o.proposer), self.by_id(o.partner)
+            self.note(f"🤝 {p.token} **{clean(p.name)}** made {q.token} **{clean(q.name)}** a trade offer.")
+            await self.push(None)
+            await self.update_panel(interaction, f"📨 Offer sent — it's waiting in **{clean(q.name)}**'s private panel.")
+
+    async def on_offer_answer(self, interaction: discord.Interaction, outcome: str) -> None:
+        """outcome: accept | decline | cancel"""
+        async with self.lock:
+            o = self.live_offer()
+            uid = interaction.user.id
+            if o is None:
+                await self.update_panel(interaction, "⌛ That offer is no longer open.")
+                return
+            if outcome in ("accept", "decline") and uid != o.partner:
+                await self.update_panel(interaction, "Only the player this offer was made to can answer it.")
+                return
+            if outcome == "cancel" and uid != o.proposer:
+                await self.update_panel(interaction, "Only the player who made the offer can withdraw it.")
                 return
             p, q = self.by_id(o.proposer), self.by_id(o.partner)
-            embed = discord.Embed(title="🤝 Trade offer", color=self.theme["color"],
-                                  description=f"{p.token} <@{p.user_id}> offers {q.token} <@{q.user_id}> a deal:")
-            embed.add_field(name=f"{p.token} {clean(p.name)} gives", value=self.describe_side(o.give_props, o.give_cash))
-            embed.add_field(name=f"{q.token} {clean(q.name)} gives", value=self.describe_side(o.get_props, o.get_cash))
-            embed.set_footer(text=f"Only {q.name} can answer · expires in {TRADE_TIMEOUT // 60} minutes")
-            view = TradeOfferView(self, o)
-            o.embed = embed
-            try:
-                o.message = await self.channel.send(
-                    content=f"<@{q.user_id}>", embed=embed, view=view,
-                    allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=q.user_id)]))
-            except discord.HTTPException:
-                await deny(interaction, "⚠️ I couldn't post the offer in this channel.")
-                return
-            o.view = view
-            self.offer = o
-        await interaction.response.edit_message(content="📨 Offer sent — waiting for an answer.", view=None)
-
-    async def resolve_offer(self, interaction: Optional[discord.Interaction], o: TradeOffer,
-                            outcome: str) -> None:
-        """outcome: accept | decline | cancel | expire"""
-        async with self.lock:
-            if self.offer is not o:
-                if interaction is not None:
-                    await deny(interaction, "⌛ That offer is no longer open.")
-                return
-            status, text = "", ""
             if outcome == "accept":
                 error = self.validate_offer(o, check_turn=False)
                 if error:
                     status = f"❌ Deal void — {error}"
                 else:
-                    p, q = self.by_id(o.proposer), self.by_id(o.partner)
                     for s in o.give_props:
                         self.owner[s] = q.user_id
                     for s in o.get_props:
@@ -1115,51 +1212,44 @@ class TycoonGame:
                     p.cash += o.get_cash - o.give_cash
                     q.cash += o.give_cash - o.get_cash
                     status = "✅ Deal done!"
-                    self.note(f"🤝 {p.token} **{clean(p.name)}** and {q.token} **{clean(q.name)}** made a trade.")
+                    self.note(f"🤝 {p.token} **{clean(p.name)}** and {q.token} **{clean(q.name)}** made a trade.",
+                              sticky=True)
             elif outcome == "decline":
-                status = "❌ Offer declined."
-            elif outcome == "cancel":
-                status = "↩️ Offer withdrawn."
+                status = "❌ You declined the offer."
+                self.note(f"🤝 {q.token} **{clean(q.name)}** declined {p.token} **{clean(p.name)}**'s offer.",
+                          sticky=True)
             else:
-                status = "⌛ Offer expired."
-            self.expire_offer()
-            if o.message is not None:
-                try:
-                    await o.message.edit(content=status, embed=o.embed, view=None)
-                except discord.HTTPException:
-                    pass
-            if interaction is not None and not interaction.response.is_done():
-                await interaction.response.defer()
+                status = "↩️ Offer withdrawn."
+            self.offer = None
             if self.phase in ("roll", "buy"):
                 await self.push(None)
+            await self.update_panel(interaction, status)
 
     # ------------------------------ resign / idle ------------------------
-    async def on_resign_open(self, interaction: discord.Interaction, token: int) -> None:
-        if self.phase not in ("roll", "buy") or token != self.token:
-            await deny(interaction, "⌛ Those buttons are out of date — use the newest board.")
+    async def on_resign_ask(self, interaction: discord.Interaction) -> None:
+        if self.phase not in ("roll", "buy") or self.find(interaction.user.id) is None:
+            await self.update_panel(interaction, "That game is already over.")
             return
-        if self.find(interaction.user.id) is None:
-            await deny(interaction, "🚫 You're not in this game.")
-            return
-        await interaction.response.send_message(
-            "🏳️ Really leave the game? Your properties go back to the bank.",
-            view=ResignView(self, interaction.user.id), ephemeral=True)
+        e = discord.Embed(title="🏳️ Leave the game?", color=0xE74C3C,
+                          description="Your properties go back to the bank and you're out.")
+        await interaction.response.edit_message(embed=e, view=ResignView(self))
 
-    async def do_resign(self, interaction: discord.Interaction, user_id: int) -> None:
+    async def on_resign_yes(self, interaction: discord.Interaction) -> None:
         async with self.lock:
-            p = self.find(user_id)
+            p = self.find(interaction.user.id)
             if self.phase not in ("roll", "buy") or p is None:
-                await deny(interaction, "That game is already over.")
+                await self.update_panel(interaction, "That game is already over.")
                 return
-            await interaction.response.edit_message(content="🏳️ You left the game.", view=None)
             self.remove_player(p)
             await self.commit(None)
+            e = discord.Embed(title="🏳️ You left the game", color=self.theme["color"])
+            await interaction.response.edit_message(embed=e, view=None)
 
     def remove_player(self, p: Player) -> None:
         was_current = self.current is p
         self.go_bankrupt(p, None, forfeit=True)
         if self.offer is not None and p.user_id in (self.offer.proposer, self.offer.partner):
-            self.expire_offer()
+            self.offer = None
         if was_current and len(self.active()) > 1:
             self.end_turn()
 
@@ -1193,10 +1283,10 @@ class TycoonGame:
             await self.commit(None)
 
     # ------------------------------ game end -----------------------------
-    async def finish(self, interaction: Optional[discord.Interaction], outcome: str) -> None:
+    async def finish(self, outcome: str) -> None:
         """End the game. Never takes self.lock (callers already hold it)."""
         self.phase = "over"
-        self.expire_offer()
+        self.offer = None
         rated = True
         ranking: list[list[int]] = []
         if outcome == "last":
@@ -1236,7 +1326,7 @@ class TycoonGame:
             log.exception("Could not record the Property Tycoon result")
         finally:
             self.release()
-        await self.push(interaction)
+        await self.push(None)
 
 
 # ===========================================================================
@@ -1264,94 +1354,110 @@ class LobbyView(GameView):
 
 
 class TurnView(GameView):
-    """Buttons change with the phase: roll / jail / buy-or-pass."""
+    """The board message's ONLY control: the same [My Controls] button for everybody."""
 
     def __init__(self, game: TycoonGame, token: int):
         super().__init__(timeout=TURN_TIMEOUT)
         self.game = game
         self.token = token
-        p = game.current
-        assert p is not None
-        deeds = ActionButton(lambda i: game.on_deeds(i), label="My Deeds", emoji="📋",
-                             style=discord.ButtonStyle.success, row=1)
-        resign = ActionButton(lambda i: game.on_resign_open(i, token), label="Resign", emoji="🏳️",
-                              style=discord.ButtonStyle.danger, row=1)
-        if game.phase == "buy" and game.pending_buy is not None:
-            sq = SQUARES[game.pending_buy]
-            self.add_item(ActionButton(lambda i: game.on_buy(i, token, True),
-                                       label=f"Buy {sq.name} — {money(sq.price)}"[:80], emoji="💰",
-                                       style=discord.ButtonStyle.success,
-                                       disabled=p.cash < sq.price, row=0))
-            self.add_item(ActionButton(lambda i: game.on_buy(i, token, False), label="Pass",
-                                       emoji="⏭️", style=discord.ButtonStyle.secondary, row=0))
-            self.add_item(deeds)
-            self.add_item(resign)
-            return
-        if p.jailed:
-            self.add_item(ActionButton(lambda i: game.on_roll(i, token), label="Roll for Doubles",
-                                       emoji="🎲", style=discord.ButtonStyle.primary, row=0))
-            self.add_item(ActionButton(lambda i: game.on_pay_fine(i, token),
-                                       label=f"Pay {money(JAIL_FEE)}", emoji="💵",
-                                       style=discord.ButtonStyle.secondary,
-                                       disabled=p.cash < JAIL_FEE, row=0))
-            self.add_item(ActionButton(lambda i: game.on_use_card(i, token), label="Use Card",
-                                       emoji="🃏", style=discord.ButtonStyle.secondary,
-                                       disabled=p.jail_cards < 1, row=0))
-        else:
-            self.add_item(ActionButton(lambda i: game.on_roll(i, token), label="Roll Dice",
-                                       emoji="🎲", style=discord.ButtonStyle.primary, row=0))
-        self.add_item(ActionButton(lambda i: game.on_upgrade_open(i, token), label="Upgrade",
-                                   emoji="🏗️", style=discord.ButtonStyle.secondary, row=0 if not p.jailed else 1))
-        self.add_item(ActionButton(lambda i: game.on_trade_open(i, token), label="Trade", emoji="🤝",
-                                   style=discord.ButtonStyle.secondary, row=0 if not p.jailed else 1))
-        self.add_item(deeds)
-        self.add_item(resign)
+        self.add_item(ActionButton(game.open_panel, label="My Controls", emoji="🎮",
+                                   style=discord.ButtonStyle.primary))
 
     async def on_timeout(self) -> None:
         await self.game.on_turn_timeout(self.token)
 
 
+class MainPanel(GameView):
+    """Private panel. Turn buttons exist ONLY when it is your turn; offer buttons only for
+    the two people involved in a pending trade."""
+
+    def __init__(self, game: TycoonGame, token: int, p: Player, mine: bool, offer: Optional[TradeOffer]):
+        super().__init__(timeout=PANEL_TIMEOUT)
+        if mine:
+            if game.phase == "buy" and game.pending_buy is not None:
+                sq = SQUARES[game.pending_buy]
+                self.add_item(ActionButton(lambda i: game.on_buy(i, token, True),
+                                           label=f"Buy {sq.name} — {money(sq.price)}"[:80], emoji="💰",
+                                           style=discord.ButtonStyle.success, disabled=p.cash < sq.price, row=0))
+                self.add_item(ActionButton(lambda i: game.on_buy(i, token, False), label="Pass",
+                                           emoji="⏭️", style=discord.ButtonStyle.secondary, row=0))
+            else:
+                if p.jailed:
+                    self.add_item(ActionButton(lambda i: game.on_roll(i, token), label="Roll for Doubles",
+                                               emoji="🎲", style=discord.ButtonStyle.primary, row=0))
+                    self.add_item(ActionButton(lambda i: game.on_pay_fine(i, token),
+                                               label=f"Pay {money(JAIL_FEE)}", emoji="💵",
+                                               style=discord.ButtonStyle.secondary,
+                                               disabled=p.cash < JAIL_FEE, row=0))
+                    self.add_item(ActionButton(lambda i: game.on_use_card(i, token), label="Use Card",
+                                               emoji="🃏", style=discord.ButtonStyle.secondary,
+                                               disabled=p.jail_cards < 1, row=0))
+                else:
+                    self.add_item(ActionButton(lambda i: game.on_roll(i, token), label="Roll Dice",
+                                               emoji="🎲", style=discord.ButtonStyle.primary, row=0))
+                self.add_item(ActionButton(lambda i: game.on_upgrade_open(i, token), label="Upgrade",
+                                           emoji="🏗️", style=discord.ButtonStyle.secondary, row=1))
+                self.add_item(ActionButton(lambda i: game.on_trade_open(i, token), label="Trade",
+                                           emoji="🤝", style=discord.ButtonStyle.secondary, row=1))
+        if offer is not None:
+            if offer.partner == p.user_id:
+                self.add_item(ActionButton(lambda i: game.on_offer_answer(i, "accept"), label="Accept offer",
+                                           emoji="✅", style=discord.ButtonStyle.success, row=2))
+                self.add_item(ActionButton(lambda i: game.on_offer_answer(i, "decline"), label="Decline",
+                                           emoji="❌", style=discord.ButtonStyle.danger, row=2))
+            elif offer.proposer == p.user_id:
+                self.add_item(ActionButton(lambda i: game.on_offer_answer(i, "cancel"), label="Withdraw offer",
+                                           emoji="↩️", style=discord.ButtonStyle.secondary, row=2))
+        self.add_item(ActionButton(game.on_resign_ask, label="Resign", emoji="🏳️",
+                                   style=discord.ButtonStyle.secondary, row=3))
+
+
 class UpgradeSelect(discord.ui.Select):
-    def __init__(self, game: TycoonGame, user_id: int, options: list[discord.SelectOption]):
+    def __init__(self, game: TycoonGame, token: int, options: list[discord.SelectOption]):
         super().__init__(placeholder="Choose a district to upgrade…", options=options)
         self.game = game
-        self.user_id = user_id
+        self.token = token
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        await self.game.do_upgrade(interaction, self.user_id, int(self.values[0]))
+        await self.game.do_upgrade(interaction, self.token, int(self.values[0]))
 
 
 class UpgradeView(GameView):
-    def __init__(self, game: TycoonGame, user_id: int, options: list[discord.SelectOption]):
-        super().__init__(timeout=120)
-        self.add_item(UpgradeSelect(game, user_id, options))
+    def __init__(self, game: TycoonGame, token: int, options: list[discord.SelectOption]):
+        super().__init__(timeout=PANEL_TIMEOUT)
+        self.add_item(UpgradeSelect(game, token, options))
+        self.add_item(ActionButton(game.on_back, label="Back", emoji="↩️",
+                                   style=discord.ButtonStyle.secondary, row=1))
 
 
 class PartnerSelect(discord.ui.Select):
-    def __init__(self, game: TycoonGame, user_id: int, partners: list[Player]):
+    def __init__(self, game: TycoonGame, token: int, partners: list[Player]):
         options = [discord.SelectOption(label=f"{p.name}"[:100], value=str(p.user_id), emoji=p.token,
                                         description=f"{money(p.cash)} · {len(game.owned_by(p.user_id))} deeds")
                    for p in partners]
         super().__init__(placeholder="Pick a trading partner…", options=options)
         self.game = game
-        self.user_id = user_id
+        self.token = token
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        await self.game.on_trade_partner(interaction, self.user_id, int(self.values[0]))
+        await self.game.on_trade_partner(interaction, self.token, int(self.values[0]))
 
 
 class PartnerView(GameView):
-    def __init__(self, game: TycoonGame, user_id: int, partners: list[Player]):
-        super().__init__(timeout=120)
-        self.add_item(PartnerSelect(game, user_id, partners))
+    def __init__(self, game: TycoonGame, token: int, partners: list[Player]):
+        super().__init__(timeout=PANEL_TIMEOUT)
+        self.add_item(PartnerSelect(game, token, partners))
+        self.add_item(ActionButton(game.on_back, label="Back", emoji="↩️",
+                                   style=discord.ButtonStyle.secondary, row=1))
 
 
 class TradeBuilderView(GameView):
-    """Up to four select menus (properties + cash for each side) and Send / Cancel."""
+    """Up to four select menus (properties + cash for each side) and Send / Back."""
 
-    def __init__(self, game: TycoonGame, p: Player, q: Player):
-        super().__init__(timeout=180)
+    def __init__(self, game: TycoonGame, token: int, p: Player, q: Player):
+        super().__init__(timeout=PANEL_TIMEOUT)
         self.game = game
+        self.token = token
         self.p, self.q = p, q
         self.give_props: list[int] = []
         self.get_props: list[int] = []
@@ -1369,18 +1475,13 @@ class TradeBuilderView(GameView):
             row += 1
         self.add_item(ActionButton(self.send, label="Send Offer", emoji="📨",
                                    style=discord.ButtonStyle.success, row=min(row, 4)))
-        self.add_item(ActionButton(self.cancel, label="Cancel", emoji="✖️",
+        self.add_item(ActionButton(game.on_back, label="Back", emoji="↩️",
                                    style=discord.ButtonStyle.secondary, row=min(row, 4)))
 
     async def send(self, interaction: discord.Interaction) -> None:
         offer = TradeOffer(self.p.user_id, self.q.user_id, list(self.give_props), list(self.get_props),
                            self.give_cash, self.get_cash)
-        self.stop()
-        await self.game.send_offer(interaction, offer)
-
-    async def cancel(self, interaction: discord.Interaction) -> None:
-        self.stop()
-        await interaction.response.edit_message(content="🤝 Trade cancelled.", view=None)
+        await self.game.send_offer(interaction, self.token, offer)
 
 
 class PropSelect(discord.ui.Select):
@@ -1411,37 +1512,13 @@ class CashSelect(discord.ui.Select):
         await interaction.response.defer()
 
 
-class TradeOfferView(GameView):
-    def __init__(self, game: TycoonGame, offer: TradeOffer):
-        super().__init__(timeout=TRADE_TIMEOUT)
-        self.game = game
-        self.offer = offer
-        self.add_item(ActionButton(lambda i: self.answer(i, "accept"), label="Accept", emoji="✅",
-                                   style=discord.ButtonStyle.success))
-        self.add_item(ActionButton(lambda i: self.answer(i, "decline"), label="Decline", emoji="❌",
-                                   style=discord.ButtonStyle.danger))
-        self.add_item(ActionButton(lambda i: self.answer(i, "cancel"), label="Withdraw", emoji="↩️",
-                                   style=discord.ButtonStyle.secondary))
-
-    async def answer(self, interaction: discord.Interaction, outcome: str) -> None:
-        uid = interaction.user.id
-        if outcome == "cancel" and uid != self.offer.proposer:
-            await deny(interaction, "Only the player who made the offer can withdraw it.")
-            return
-        if outcome in ("accept", "decline") and uid != self.offer.partner:
-            await deny(interaction, "Only the player this offer was made to can answer it.")
-            return
-        await self.game.resolve_offer(interaction, self.offer, outcome)
-
-    async def on_timeout(self) -> None:
-        await self.game.resolve_offer(None, self.offer, "expire")
-
-
 class ResignView(GameView):
-    def __init__(self, game: TycoonGame, user_id: int):
-        super().__init__(timeout=60)
-        self.add_item(ActionButton(lambda i: game.do_resign(i, user_id), label="Yes, leave the game",
-                                   emoji="🏳️", style=discord.ButtonStyle.danger))
+    def __init__(self, game: TycoonGame):
+        super().__init__(timeout=120)
+        self.add_item(ActionButton(game.on_resign_yes, label="Yes, leave the game", emoji="🏳️",
+                                   style=discord.ButtonStyle.danger))
+        self.add_item(ActionButton(game.on_back, label="Back", emoji="↩️",
+                                   style=discord.ButtonStyle.secondary))
 
 
 # ===========================================================================

@@ -7,8 +7,8 @@ Python (plus honest random dice).
 
 Cartridges (one module each, lazily loaded from games/):
     ♟️  Emoji Chess        games/chess_game.py   FREE
-    🐍  Snakes & Ladders   games/snakes.py       FREE
-    💥  Bump!              games/bump.py         FREE
+    🚢  Fleet Command      games/fleet.py        FREE   (hidden-fleet naval duel)
+    💎  Gem Pits           games/gempits.py      FREE   (mancala-style strategy)
     🔤  Word Grid          games/wordgrid.py     PRO
     🏙️  Property Tycoon    games/tycoon.py       PRO
 
@@ -70,7 +70,7 @@ log = logging.getLogger("gamebot")
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = os.getenv("DB_PATH", "").strip() or str(BASE_DIR / "bot_data.db")
 
-STATUS_TEXT = "🎮 /play | Chess · Snakes · Bump · Word Grid · Tycoon"
+STATUS_TEXT = "🎮 /play | Chess · Fleet Command · Gem Pits · Word Grid · Tycoon"
 FREE_CHANNEL_LIMIT = 1          # free tier: concurrent active games per channel
 MAX_GAME_AGE = 12 * 60 * 60     # safety net: a slot older than this is reclaimed
 
@@ -114,10 +114,12 @@ CARTRIDGES: dict[str, Cartridge] = {c.key: c for c in (
     Cartridge("chess", "Emoji Chess", "♟️", "games.chess_game", False,
               "Full legal chess — castling, en passant, promotion, clocks and every draw rule, "
               "played entirely with buttons.", "2 players"),
-    Cartridge("snakes", "Snakes & Ladders", "🐍", "games.snakes", False,
-              "Race to square 100 on a 10×10 emoji board. One big Roll Dice button.", "2–4 players"),
-    Cartridge("bump", "Bump!", "💥", "games.bump", False,
-              "Four-pawn race: draw cards, swap places and bump rivals back to Start.", "2–4 players"),
+    Cartridge("fleet", "Fleet Command", "🚢", "games.fleet", False,
+              "Hide your fleet, hunt theirs. You only ever see your own board — shots land on theirs.",
+              "2 players"),
+    Cartridge("gempits", "Gem Pits", "💎", "games.gempits", False,
+              "Sow gems round the board, steal with captures, chain extra turns. No dice — pure strategy.",
+              "2 players"),
     Cartridge("wordgrid", "Word Grid", "🔤", "games.wordgrid", True,
               "15×15 bonus-grid word battle with private tile racks.", "2–4 players"),
     Cartridge("tycoon", "Property Tycoon", "🏙️", "games.tycoon", True,
@@ -202,7 +204,7 @@ def upsell_embed(feature: str) -> discord.Embed:
     embed.add_field(name="⭐ Pro unlocks", value="\n".join(PRO_FEATURES), inline=False)
     embed.add_field(
         name="🆓 Always free",
-        value="♟️ Emoji Chess · 🐍 Snakes & Ladders · 💥 Bump!\n"
+        value="♟️ Emoji Chess · 🚢 Fleet Command · 💎 Gem Pits\n"
               "Default theme · 1 active game per channel",
         inline=False)
     if not (PRO_SKU_IDS or PRO_UPGRADE_URL):
@@ -737,16 +739,16 @@ async def chess_cmd(interaction: discord.Interaction,
     await launch_game(interaction, "chess", minutes=minutes, opponent=opponent)
 
 
-@bot.tree.command(name="snakes", description="🐍 Open a Snakes & Ladders lobby for 2–4 players (free)")
+@bot.tree.command(name="fleet", description="🚢 Fleet Command — a hidden-fleet naval duel for 2 players (free)")
 @app_commands.guild_only()
-async def snakes_cmd(interaction: discord.Interaction) -> None:
-    await launch_game(interaction, "snakes")
+async def fleet_cmd(interaction: discord.Interaction) -> None:
+    await launch_game(interaction, "fleet")
 
 
-@bot.tree.command(name="bump", description="💥 Open a Bump! lobby — a 4-pawn race for 2–4 players (free)")
+@bot.tree.command(name="gempits", description="💎 Gem Pits — a mancala-style strategy game for 2 players (free)")
 @app_commands.guild_only()
-async def bump_cmd(interaction: discord.Interaction) -> None:
-    await launch_game(interaction, "bump")
+async def gempits_cmd(interaction: discord.Interaction) -> None:
+    await launch_game(interaction, "gempits")
 
 
 @bot.tree.command(name="wordgrid", description="🔤 Word Grid — 15×15 bonus-grid word battle (Pro)")

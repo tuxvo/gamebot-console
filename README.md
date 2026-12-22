@@ -1,23 +1,32 @@
 # 🕹️ Retro Tabletop Console — a Discord game bot
 
-Five classic tabletop games in one Discord bot. **100% deterministic Python — no AI, no external APIs.**
-Everything is played with buttons and menus (the only typing is the Word Grid word pop-up).
+Five tabletop games in one Discord bot. **100% deterministic Python — no AI, no external APIs.**
+Everything is played with buttons and menus (typing is only ever used in two small pop-ups: Word Grid words and Fleet Command manual ship placement).
 
 | Cartridge | Command | Players | Tier |
 |---|---|---|---|
 | ♟️ **Emoji Chess** — castling, en passant, promotion, clocks, every draw rule | `/chess` | 2 | Free |
-| 🐍 **Snakes & Ladders** — 10×10 emoji board, one Roll Dice button | `/snakes` | 2–4 | Free |
-| 💥 **Bump!** — 4-pawn race: draw 1–12 / Start / Swap / Bump! cards | `/bump` | 2–4 | Free |
+| 🚢 **Fleet Command** — hidden-fleet naval duel; you only ever see *your own* board | `/fleet` | 2 | Free |
+| 💎 **Gem Pits** — mancala-style sowing & capturing strategy, no dice | `/gempits` | 2 | Free |
 | 🔤 **Word Grid** — 15×15 bonus grid (2L/3L/2W/3W), private racks, built-in dictionary | `/wordgrid` | 2–4 | ⭐ Pro |
-| 🏙️ **Property Tycoon** — dice, rent, upgrades, event cards, jail, button-driven trading | `/tycoon` | 2–4 | ⭐ Pro |
+| 🏙️ **Property Tycoon** — dice, rent, upgrades, event cards, jail, private trade offers | `/tycoon` | 2–4 | ⭐ Pro |
 
 Other commands: `/play` (cartridge menu) · `/theme` · `/leaderboard` · `/help`
+
+## How the controls work (no confusing buttons)
+
+Discord shows the same buttons on a shared message to everyone, so a "Roll Dice" button would be visible to the wrong player.
+Instead, in **Fleet Command, Gem Pits, Word Grid and Property Tycoon** the board message has exactly **one** button
+(*My Fleet* / *My Move* / *My Rack & Moves* / *My Controls*) that is the same for everybody. It opens a **private panel**
+only you can see. On your turn the panel holds the real controls (roll, fire, pick a pit, play a word…); when it isn't your
+turn it just says who you're waiting for. The board also shows only the **most recent turn** under "Last turn".
+(Emoji Chess keeps its original three-message dashboard.)
 
 ## Free vs Pro
 
 | | Free | ⭐ Pro |
 |---|---|---|
-| Chess, Snakes & Ladders, Bump! | ✅ | ✅ |
+| Emoji Chess, Fleet Command, Gem Pits | ✅ | ✅ |
 | Word Grid, Property Tycoon | 🔒 upsell | ✅ |
 | Active games per channel | 1 | unlimited |
 | Board skins (Classic Retro / Neon Cyber / Midnight Dark) | Classic only | ✅ all three |
@@ -34,7 +43,7 @@ A user or server counts as Pro if **any** of these is true:
    ```
    https://discord.com/oauth2/authorize?client_id=YOUR_CLIENT_ID&scope=bot+applications.commands&permissions=117760
    ```
-   That grants View Channel, Send Messages, Embed Links, Attach Files and Read Message History.
+   That grants View Channel, Send Messages, Embed Links, Attach Files (Word Grid's board image) and Read Message History.
    No privileged intents are needed.
 3. **Install** (Python 3.10+):
    ```bash
@@ -47,7 +56,7 @@ A user or server counts as Pro if **any** of these is true:
    ```bash
    python main.py
    ```
-   then type `/play` in your server.
+   then type `/play` in your server. (Every game needs 2 people — use a second account or a friend to test.)
 
 ### Environment variables
 
@@ -75,8 +84,8 @@ Check Discord's current eligibility and payout requirements for monetized apps b
 main.py              bot setup, /play, /theme, /leaderboard, /help, SQLite, Pro checks
 games/
   chess_game.py      ♟️ Emoji Chess
-  snakes.py          🐍 Snakes & Ladders
-  bump.py            💥 Bump!
+  fleet.py           🚢 Fleet Command
+  gempits.py         💎 Gem Pits
   wordgrid.py        🔤 Word Grid
   tycoon.py          🏙️ Property Tycoon
   words.txt          Word Grid dictionary (ENABLE word list, public domain)
@@ -91,5 +100,6 @@ Each cartridge is self-contained and exposes `async def start(interaction, conso
 
 * Games live in memory: if the bot restarts, games in progress end (stats already saved stay saved).
 * To keep it online 24/7, run it on a small server (VPS, Raspberry Pi, …) with a persistent disk for `bot_data.db`.
+* Private panels are Discord "ephemeral" messages. If someone dismisses one, they just tap the board's button again.
 * Word Grid draws its board with Pillow; if Pillow ever fails it falls back to a text board.
 * Never commit your `.env`. If a token leaks, reset it in the Developer Portal immediately.

@@ -8,13 +8,15 @@ THE BOARD
   The board is drawn as a real image (colours follow your /theme skin). The
   centre square (H8) is a double-word square and the first word must cover it.
 
-YOUR TILES
-  Everybody holds a private rack of 7 tiles. Tap [🔤 My Rack] to see yours —
-  the answer is ephemeral, so only you can read it. The [📝 Play Word] pop-up
-  shows your rack too.
+PRIVATE PANELS — no turn buttons in front of the wrong player
+  The board message has ONE button, [🔤 My Rack & Moves], the same for everybody.
+  It opens a PRIVATE panel (only you can see it) with your rack. On your turn that
+  panel also holds [📝 Play Word], [🔄 Exchange] and [⏭ Pass]; when it isn't your
+  turn it just says who you're waiting for. Only the board's most recent turn is
+  shown under "Last turn" — older plays disappear.
 
 PLAYING A WORD  (the only place anything is typed)
-  Tap [📝 Play Word] and fill in the pop-up:
+  Tap [📝 Play Word] and fill in the pop-up (it shows your rack too):
      Word       the WHOLE word you are building, including letters already on
                 the board that it runs through   e.g.  QUIZ
      Start      the square its first letter sits on                 e.g.  H8
@@ -28,7 +30,7 @@ PLAYING A WORD  (the only place anything is typed)
 OTHER TURN OPTIONS
   🔄 Exchange   swap tiles for new ones (needs 7+ tiles left in the bag)
   ⏭ Pass       skip your turn
-  🏳️ Resign    leave the game
+  🏳️ Resign    leave the game (in your panel)
 
 GAME END
   The game ends when a player empties their rack with the bag empty, or after
@@ -72,6 +74,7 @@ BINGO_BONUS = 50
 SCORELESS_LIMIT = 6
 LOBBY_TIMEOUT = 10 * 60
 TURN_TIMEOUT = 10 * 60
+PANEL_TIMEOUT = 15 * 60
 IDLE_STRIKES = 3
 LOG_LINES = 5
 WORDS_PATH = Path(__file__).with_name("words.txt")
@@ -495,6 +498,8 @@ class WordGridGame:
         self.turn = 0
         self.scoreless = 0
         self.last_cells: set[tuple[int, int]] = set()
+        self.turn_serial = 0
+        self.log_serial = 0
         self.log: deque[str] = deque(maxlen=LOG_LINES)
         self.went_out: Optional[Player] = None
         self.result_text = ""
@@ -514,6 +519,11 @@ class WordGridGame:
         return [p for p in self.players if not p.removed]
 
     def note(self, line: str) -> None:
+        """Log an event. Only the most recent TURN is ever shown, so the log clears itself
+        the first time something is recorded after the turn has changed hands."""
+        if self.log_serial != self.turn_serial:
+            self.log.clear()
+            self.log_serial = self.turn_serial
         self.log.append(line)
 
     def release(self) -> None:
@@ -529,6 +539,7 @@ class WordGridGame:
             nxt = (self.turn + step) % n
             if not self.players[nxt].removed:
                 self.turn = nxt
+                self.turn_serial += 1
                 return
 
     # ------------------------------ rendering ----------------------------
@@ -550,7 +561,7 @@ class WordGridGame:
             e.description = (
                 f"<@{self.host_id}> opened a game — **{MIN_PLAYERS}–{MAX_PLAYERS} players**.\n\n"
                 "🧩 Build crossing words on a 15×15 grid of **2L / 3L / 2W / 3W** bonus squares.\n"
-                "🔤 Every player gets a **private rack** of 7 tiles (tap **My Rack** to peek).\n"
+                "🔤 Every player gets a **private rack** of 7 tiles — your panel is only visible to you.\n"
                 "📖 Every word is checked against a built-in dictionary.\n"
                 "🎯 Use all 7 tiles in one turn for a **+50 bingo**.\n\n"
                 "Tap **Join** to take a seat. The host taps **Start Game** when everyone is in.")
@@ -564,7 +575,8 @@ class WordGridGame:
                 e.title = f"🏁 {GAME_NAME} — Game over"
                 e.description = f"{self.result_text}{self.elo_line}"
             elif with_image:
-                e.description = ("**Play Word** pop-up: the whole word · start square (like `H8`) · "
+                e.description = ("Tap **🔤 My Rack & Moves** for your private rack and turn buttons. "
+                                 "Play Word pop-up: the whole word · start square (like `H8`) · "
                                  "**A**cross or **D**own.")
             if with_image:
                 e.set_image(url="attachment://board.png")
@@ -574,9 +586,9 @@ class WordGridGame:
             cur = self.current
             if cur is not None:
                 e.add_field(name="🎯 Turn",
-                            value=f"<@{cur.user_id}> — **📝 Play Word**, 🔄 Exchange or ⏭ Pass",
+                            value=f"<@{cur.user_id}> — tap **🔤 My Rack & Moves** to play",
                             inline=False)
-            e.add_field(name="Last plays", value="\n".join(self.log) or "—", inline=False)
+            e.add_field(name="Last turn", value="\n".join(self.log) or "—", inline=False)
             footer += f" · 🎒 {len(self.bag)} tiles in the bag"
         if self.launch.pro:
             footer += " · ⭐ Pro"
@@ -695,6 +707,7 @@ class WordGridGame:
             self.phase = "playing"
             order = " → ".join(f"**{clean(p.name)}**" for p in self.players)
             self.note(f"🎬 Game on! Turn order: {order}")
+            self.turn_serial = 1                         # so the first real play replaces this line
             await self.push(interaction)
 
     async def on_cancel(self, interaction: discord.Interaction, token: int) -> None:
@@ -722,20 +735,61 @@ class WordGridGame:
     # ------------------------------ turn checks --------------------------
     def check_turn(self, interaction: discord.Interaction, token: int) -> Optional[str]:
         if self.phase != "playing" or token != self.token:
-            return "⌛ Those buttons are out of date — use the newest board."
+            return "⌛ That panel was out of date — here's the latest."
         cur = self.current
         assert cur is not None
         if interaction.user.id != cur.user_id:
-            if self.find(interaction.user.id) is None:
-                return "🚫 You're not in this game."
-            return f"⏳ Not your turn — waiting on {clean(cur.name)}."
+            return "⏳ It isn't your turn."
         return None
+
+    # ------------------------------ private panel ------------------------
+    def panel_for(self, user_id: int, note: str = "") -> tuple[discord.Embed, Optional[discord.ui.View]]:
+        """What this person should see in their private panel right now."""
+        e = discord.Embed(color=self.theme["color"])
+        p = self.find(user_id)
+        extra = f"{note}\n\n" if note else ""
+        if p is None:
+            e.title = f"🔤 {GAME_NAME}"
+            e.description = f"{extra}👀 You're not holding a rack in this game.\n\n{self.players_text()}"
+            return e, None
+        if self.phase == "over":
+            e.title = f"🏁 {GAME_NAME} — Game over"
+            e.description = f"{extra}{self.result_text}"
+            return e, None
+        cur = self.current
+        assert cur is not None
+        mine = cur is p
+        total = sum(LETTER_VALUES[t] for t in p.rack)
+        e.title = "📝 Your turn" if mine else f"⏳ Waiting for {clean(cur.name)}"
+        todo = ("Choose **Play Word**, **Exchange** or **Pass**." if mine else
+                f"**{clean(cur.name)}** is playing — your move buttons appear here when it's your turn.")
+        e.description = (f"{extra}🔤 **Your rack** (★ = blank)\n{rack_text(p.rack)}\n\n"
+                         f"Score **{p.score}** · tiles worth {total} · 🎒 {len(self.bag)} in the bag\n\n{todo}")
+        return e, RackPanel(self, self.token, mine)
+
+    async def open_panel(self, interaction: discord.Interaction) -> None:
+        """Public [My Rack & Moves] button: send this person their private panel."""
+        if self.phase == "lobby":
+            await deny(interaction, "The game hasn't started yet.")
+            return
+        embed, view = self.panel_for(interaction.user.id)
+        kwargs: dict[str, Any] = {"embed": embed, "ephemeral": True}
+        if view is not None:
+            kwargs["view"] = view
+        await interaction.response.send_message(**kwargs)
+
+    async def update_panel(self, interaction: discord.Interaction, note: str = "") -> None:
+        embed, view = self.panel_for(interaction.user.id, note)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(embed=embed, view=view)
+        else:
+            await interaction.response.edit_message(embed=embed, view=view)
 
     # ------------------------------ turn actions -------------------------
     async def on_play(self, interaction: discord.Interaction, token: int) -> None:
         problem = self.check_turn(interaction, token)
         if problem:
-            await deny(interaction, problem)
+            await self.update_panel(interaction, problem)
             return
         cur = self.current
         assert cur is not None
@@ -746,7 +800,7 @@ class WordGridGame:
         async with self.lock:
             problem = self.check_turn(interaction, token)
             if problem:
-                await deny(interaction, problem)
+                await self.update_panel(interaction, problem)
                 return
             cur = self.current
             assert cur is not None
@@ -769,28 +823,27 @@ class WordGridGame:
             bingo = f" 🎉 **BINGO +{BINGO_BONUS}!**" if res.bingo else ""
             self.note(f"📝 **{clean(cur.name)}** played **{res.words[0][0]}** "
                       f"for **{res.score}** ({parts}){bingo}")
-            await interaction.response.send_message(
-                f"✅ **{res.words[0][0]}** scored **{res.score}**!\n"
-                f"🔤 Your new rack: {rack_text(cur.rack)}", ephemeral=True)
+            summary = f"✅ **{res.words[0][0]}** scored **{res.score}**!"
             if not cur.rack and not self.bag:
                 self.went_out = cur
                 await self.finish()
             else:
                 self.advance()
                 await self.push(None)
+            await self.update_panel(interaction, summary)
 
     async def on_pass(self, interaction: discord.Interaction, token: int) -> None:
         async with self.lock:
             problem = self.check_turn(interaction, token)
             if problem:
-                await deny(interaction, problem)
+                await self.update_panel(interaction, problem)
                 return
             cur = self.current
             assert cur is not None
             cur.idle = 0
-            await interaction.response.defer()
             self.note(f"⏭ **{clean(cur.name)}** passed.")
             await self.scoreless_turn()
+            await self.update_panel(interaction, "⏭ You passed.")
 
     async def scoreless_turn(self) -> None:
         """A turn that scored nothing (pass / exchange / timeout). Caller holds the lock."""
@@ -803,41 +856,36 @@ class WordGridGame:
         self.advance()
         await self.push(None)
 
-    async def on_rack(self, interaction: discord.Interaction) -> None:
-        p = self.find(interaction.user.id)
-        if self.phase != "playing" or p is None:
-            await deny(interaction, "🚫 You're not in this game.")
-            return
-        total = sum(LETTER_VALUES[t] for t in p.rack)
-        await deny(interaction, f"🔤 **Your rack** (★ = blank)\n{rack_text(p.rack)}\n"
-                                f"Score **{p.score}** · tiles worth {total} · 🎒 {len(self.bag)} in the bag")
-
     async def on_exchange_open(self, interaction: discord.Interaction, token: int) -> None:
         problem = self.check_turn(interaction, token)
         if problem:
-            await deny(interaction, problem)
+            await self.update_panel(interaction, problem)
             return
         if len(self.bag) < RACK_SIZE:
-            await deny(interaction, f"🎒 The bag only has {len(self.bag)} tiles — you can't "
-                                    f"exchange when it has fewer than {RACK_SIZE}.")
+            await self.update_panel(interaction, f"🎒 The bag only has {len(self.bag)} tiles — you can't "
+                                                 f"exchange when it has fewer than {RACK_SIZE}.")
             return
         cur = self.current
         assert cur is not None
-        await interaction.response.send_message(
-            "🔄 **Exchange tiles** — pick the tiles to throw back (this ends your turn).",
-            view=ExchangeView(self, token, cur), ephemeral=True)
+        e = discord.Embed(title="🔄 Exchange tiles", color=self.theme["color"],
+                          description=f"Pick the tiles to throw back — this ends your turn.\n\n"
+                                      f"🔤 {rack_text(cur.rack)}")
+        await interaction.response.edit_message(embed=e, view=ExchangeView(self, token, cur))
+
+    async def on_exchange_back(self, interaction: discord.Interaction) -> None:
+        await self.update_panel(interaction)
 
     async def do_exchange(self, interaction: discord.Interaction, token: int,
                           picks: list[int]) -> None:
         async with self.lock:
             problem = self.check_turn(interaction, token)
             if problem:
-                await deny(interaction, problem)
+                await self.update_panel(interaction, problem)
                 return
             cur = self.current
             assert cur is not None
             if len(self.bag) < RACK_SIZE or not picks or any(not 0 <= k < len(cur.rack) for k in picks):
-                await deny(interaction, "⚠️ That exchange isn't possible any more.")
+                await self.update_panel(interaction, "⚠️ That exchange isn't possible any more.")
                 return
             cur.idle = 0
             thrown = [cur.rack[k] for k in picks]
@@ -846,31 +894,29 @@ class WordGridGame:
             self.bag.extend(thrown)
             self.rng.shuffle(self.bag)
             self.note(f"🔄 **{clean(cur.name)}** exchanged {len(thrown)} tile(s).")
-            await interaction.response.edit_message(
-                content=f"🔄 Exchanged {len(thrown)} tile(s).\n🔤 Your new rack: {rack_text(cur.rack)}",
-                view=None)
             await self.scoreless_turn()
+            await self.update_panel(interaction, f"🔄 Exchanged {len(thrown)} tile(s).")
 
-    async def on_resign_open(self, interaction: discord.Interaction, token: int) -> None:
-        if self.phase != "playing" or token != self.token:
-            await deny(interaction, "⌛ Those buttons are out of date — use the newest board.")
+    async def on_resign_ask(self, interaction: discord.Interaction) -> None:
+        if self.phase != "playing" or self.find(interaction.user.id) is None:
+            await self.update_panel(interaction, "That game is already over.")
             return
-        if self.find(interaction.user.id) is None:
-            await deny(interaction, "🚫 You're not in this game.")
-            return
-        await interaction.response.send_message(
-            "🏳️ Really leave the game? Your tiles go back in the bag.",
-            view=ResignView(self, token, interaction.user.id), ephemeral=True)
+        e = discord.Embed(title="🏳️ Leave the game?", color=0xE74C3C,
+                          description="Your tiles go back in the bag and you're out.")
+        await interaction.response.edit_message(embed=e, view=ResignView(self))
 
-    async def do_resign(self, interaction: discord.Interaction, user_id: int) -> None:
+    async def on_resign_back(self, interaction: discord.Interaction) -> None:
+        await self.update_panel(interaction)
+
+    async def on_resign_yes(self, interaction: discord.Interaction) -> None:
         async with self.lock:
-            p = self.find(user_id)
+            p = self.find(interaction.user.id)
             if self.phase != "playing" or p is None:
-                await deny(interaction, "That game is already over.")
+                await self.update_panel(interaction, "That game is already over.")
                 return
-            await interaction.response.edit_message(content="🏳️ You left the game.", view=None)
             self.note(f"🏳️ **{clean(p.name)}** resigned.")
             await self.remove_player(p, forfeit_reason="the other players resigned")
+            await self.update_panel(interaction, "🏳️ You left the game.")
 
     async def remove_player(self, p: Player, forfeit_reason: str) -> None:
         """Take a player out of the game. Caller holds the lock."""
@@ -976,23 +1022,33 @@ class LobbyView(GameView):
 
 
 class TurnView(GameView):
+    """The board message's ONLY control: the same [My Rack & Moves] button for everybody."""
+
     def __init__(self, game: WordGridGame, token: int):
         super().__init__(timeout=TURN_TIMEOUT)
         self.game = game
         self.token = token
-        self.add_item(ActionButton(lambda i: game.on_play(i, token), label="Play Word", emoji="📝",
-                                   style=discord.ButtonStyle.primary, row=0))
-        self.add_item(ActionButton(lambda i: game.on_exchange_open(i, token), label="Exchange",
-                                   emoji="🔄", style=discord.ButtonStyle.secondary, row=0))
-        self.add_item(ActionButton(lambda i: game.on_pass(i, token), label="Pass", emoji="⏭️",
-                                   style=discord.ButtonStyle.secondary, row=0))
-        self.add_item(ActionButton(lambda i: game.on_rack(i), label="My Rack", emoji="🔤",
-                                   style=discord.ButtonStyle.success, row=1))
-        self.add_item(ActionButton(lambda i: game.on_resign_open(i, token), label="Resign",
-                                   emoji="🏳️", style=discord.ButtonStyle.danger, row=1))
+        self.add_item(ActionButton(game.open_panel, label="My Rack & Moves", emoji="🔤",
+                                   style=discord.ButtonStyle.primary))
 
     async def on_timeout(self) -> None:
         await self.game.on_turn_timeout(self.token)
+
+
+class RackPanel(GameView):
+    """Private panel: the turn buttons exist ONLY when it is your turn."""
+
+    def __init__(self, game: WordGridGame, token: int, mine: bool):
+        super().__init__(timeout=PANEL_TIMEOUT)
+        if mine:
+            self.add_item(ActionButton(lambda i: game.on_play(i, token), label="Play Word", emoji="📝",
+                                       style=discord.ButtonStyle.primary, row=0))
+            self.add_item(ActionButton(lambda i: game.on_exchange_open(i, token), label="Exchange",
+                                       emoji="🔄", style=discord.ButtonStyle.secondary, row=0))
+            self.add_item(ActionButton(lambda i: game.on_pass(i, token), label="Pass", emoji="⏭️",
+                                       style=discord.ButtonStyle.secondary, row=0))
+        self.add_item(ActionButton(game.on_resign_ask, label="Resign", emoji="🏳️",
+                                   style=discord.ButtonStyle.danger, row=1 if mine else 0))
 
 
 class PlayModal(discord.ui.Modal):
@@ -1039,15 +1095,19 @@ class ExchangeSelect(discord.ui.Select):
 
 class ExchangeView(GameView):
     def __init__(self, game: WordGridGame, token: int, player: Player):
-        super().__init__(timeout=120)
+        super().__init__(timeout=PANEL_TIMEOUT)
         self.add_item(ExchangeSelect(game, token, player))
+        self.add_item(ActionButton(game.on_exchange_back, label="Back", emoji="↩️",
+                                   style=discord.ButtonStyle.secondary, row=1))
 
 
 class ResignView(GameView):
-    def __init__(self, game: WordGridGame, token: int, user_id: int):
-        super().__init__(timeout=60)
-        self.add_item(ActionButton(lambda i: game.do_resign(i, user_id), label="Yes, leave the game",
-                                   emoji="🏳️", style=discord.ButtonStyle.danger))
+    def __init__(self, game: WordGridGame):
+        super().__init__(timeout=120)
+        self.add_item(ActionButton(game.on_resign_yes, label="Yes, leave the game", emoji="🏳️",
+                                   style=discord.ButtonStyle.danger))
+        self.add_item(ActionButton(game.on_resign_back, label="Back", emoji="↩️",
+                                   style=discord.ButtonStyle.secondary))
 
 
 # ===========================================================================
